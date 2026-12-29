@@ -1,0 +1,58 @@
+# macOS
+.DS_Store
+._*
+.AppleDouble/
+.Spotlight-V100/
+.Trashes/
+
+# Python builds and test caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+
+# Web dependencies and generated output
+node_modules/
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+playwright-report/
+test-results/
+
+# Local configuration and credentials
+.env
+.env.*
+*.env
+*.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local databases, backup exports, and scratch files
+*.db*
+*.sqlite*
+*.dump
+*.dump.*
+*.backup
+*.backup.*
+*.sql.gz
+*.sql.zst
+dump.sql
+*.dump.sql
+pg_dump*.sql
+/dumps/
+*.log
+
+work/
+backups/

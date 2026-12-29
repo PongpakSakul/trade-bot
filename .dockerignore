@@ -1,0 +1,6 @@
+*
+!scanner.py
+!requirements.txt
+!backend/
+!backend/**/*.py
+backend/tests/
