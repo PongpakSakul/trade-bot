@@ -5,13 +5,27 @@ from contextlib import closing
 from dataclasses import asdict
 
 from backend import config
-from backend.trading.cycles import Book, Cycle
+from backend.trading.cycles import Book, Cycle, EXIT_RETRY_POLICY, LEGACY_EXIT_POLICY
 from backend.trading.equities import Fixture, apply_fixture, opening
 from backend.trading.ledger import MARKETS
 from .connection import database
 
 TRIAL = "step3b"
 VERSION = "v2"
+EXIT_POLICY_KEY = "exit_policy"
+
+
+def _decode_cycle(raw):
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("invalid journal cycle")
+    if EXIT_POLICY_KEY in payload:
+        policy = payload.pop(EXIT_POLICY_KEY)
+        if type(policy) is not str or policy != EXIT_RETRY_POLICY:
+            raise ValueError("unknown exit retry policy")
+    else:
+        policy = LEGACY_EXIT_POLICY
+    return Cycle.decode(payload), policy
 
 
 def _risk(trial, key):
@@ -55,9 +69,9 @@ def _account(db, trial, key, pending=None, *, observe=None):
     book = Book() if _risk(trial, key) else None
     account, seen, times = asdict(book) if book else opening(), {}, {}
 
-    def advance(event):
+    def advance(event, exit_policy=EXIT_RETRY_POLICY):
         if book:
-            book.advance(event)
+            book.advance(event, exit_policy=exit_policy)
             seen[event.order_id] = event
             return asdict(book)
         return _advance(account, key, event, seen, times)
@@ -65,10 +79,13 @@ def _account(db, trial, key, pending=None, *, observe=None):
     for seq, order_id, raw, snapshot in db.execute(
         "SELECT seq, order_id, fixture, balance FROM paper_journal" + where + " ORDER BY seq", scope
     ):
-        f = Cycle.decode(json.loads(raw)) if book else Fixture(**json.loads(raw))
+        if book:
+            f, policy = _decode_cycle(raw)
+        else:
+            f, policy = Fixture(**json.loads(raw)), None
         if seq != len(seen) + 1 or order_id != f.order_id or order_id in seen:
             raise ValueError("invalid journal sequence or ID")
-        account = advance(f)
+        account = advance(f, policy)
         if account != json.loads(snapshot):
             raise ValueError("journal mismatch")
         if observe is not None:
@@ -82,8 +99,9 @@ def _account(db, trial, key, pending=None, *, observe=None):
             return account
         account = advance(pending)
         snapshot = json.dumps(account)
+        encoded = {**asdict(pending), EXIT_POLICY_KEY: EXIT_RETRY_POLICY} if book else asdict(pending)
         db.execute("INSERT INTO paper_journal VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                   (*scope, len(seen), pending.order_id, json.dumps(asdict(pending)), snapshot))
+                   (*scope, len(seen), pending.order_id, json.dumps(encoded), snapshot))
         db.execute("UPDATE paper_accounts SET balance=%s" + where, (snapshot, *scope))
     return account
 

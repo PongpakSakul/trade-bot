@@ -10,11 +10,11 @@ from backend.trading.risk_demo import START_MS as T, scenario
 USD = 10**10
 
 
-def step(book, elapsed, signal=None, review=None, **prices):
+def step(book, elapsed, signal=None, review=None, exit_policy="scheduled_24s", **prices):
     now = T + elapsed
     quotes = {s: Quote(now, now, p, p, 10**6, 10**6, 0, 0) if type(p) is int else p
               for s, p in prices.items()}
-    book.advance(Cycle(str(now), now, quotes, signal, review))
+    book.advance(Cycle(str(now), now, quotes, signal, review), exit_policy=exit_policy)
 
 
 def opened():
@@ -121,7 +121,7 @@ def test_sell_during_unknown_valuation_and_pause():
 def test_expired_exit_retry_no_backdating_and_manual_review():
     book = opened()
     step(book, 500, AAPL=40000)
-    step(book, 31000, AAPL=10000)
+    step(book, 31000, exit_policy="legacy", AAPL=10000)
     assert book.limits.locked and book.exits["AAPL"] == ["profit", T + 31000]
     step(book, 31250, "AMD", AAPL=10000, AMD=10000)
     assert not book.entries and not book.pending
@@ -174,3 +174,13 @@ def test_late_quote_cannot_reverse_halt_or_invalid_book(bad):
     step(flat, 1200, "AAPL", AAPL=8500)
     step(flat, 1450, AAPL=8500)
     assert "AAPL" in flat.entries
+
+
+@pytest.mark.parametrize("delay", [30000, 30001, 31000, 50250])
+def test_scheduled_exit_retry_with_receipt_lag(delay):
+    book = opened()
+    step(book, 1000, AAPL=9000)
+    now = T + 1000 + delay
+    step(book, 1000 + delay, AAPL=Quote(now - 500, now, 8500, 8500, 10**6, 10**6, 0, 0))
+    assert book.events[0][0] == "SELL" and not book.entries
+    assert book.balance["realized"] == -15 * USD

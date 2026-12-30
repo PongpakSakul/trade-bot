@@ -8,6 +8,10 @@ from .equities import CENT, Fixture, apply_fixture, opening, regular
 from .ledger import WATCHLIST
 from .risk import VERSION, Limits, capacity, deadline, trigger
 
+EXIT_RETRY_MS = 24000
+EXIT_RETRY_POLICY = "scheduled_24s"
+LEGACY_EXIT_POLICY = "legacy"
+
 
 @dataclass(frozen=True)
 class Quote:
@@ -76,8 +80,9 @@ class Book:
         self.limits.observe(now, self.balance["cash"] + exposure - fees)
         return exposure
 
-    def _sell(self, cycle, quotes):
+    def _sell(self, cycle, quotes, *, exit_policy=EXIT_RETRY_POLICY):
         now = cycle.now
+        legacy = exit_policy == LEGACY_EXIT_POLICY
         for symbol, (entry, due) in list(self.entries.items()):
             q = quotes.get(symbol)
             reason = trigger(now, due, entry, q.bid_cents * 100 if q else None)
@@ -86,15 +91,21 @@ class Book:
             if symbol not in self.exits:
                 continue
             reason, start = self.exits[symbol]
-            if now > start + 30000 or not regular(start):
-                self.exits[symbol][1] = start = now
+            if legacy:
+                if now > start + 30000 or not regular(start):
+                    self.exits[symbol][1] = start = now
+                attempt = start
+            else:
+                attempt = start + max(0, (now - 5250 - start) // EXIT_RETRY_MS) * EXIT_RETRY_MS
             qty = self.balance["positions"][symbol][0]
-            if (not q or q.bid_micros < qty or q.event_ms < start + 250
+            if (not regular(attempt) or now > attempt + 30000
+                    or not q or q.bid_micros < qty or q.event_ms < attempt + 250
                     or self.balance["cash"] + q.ticks * qty < q.fee_cents * CENT):
-                self.events.append(["VERIFY", "exit pending", symbol, reason])
+                status = "exit overdue" if not legacy and now > start + 30000 else "exit pending"
+                self.events.append(["VERIFY", status, symbol, reason])
                 continue
             fill = Fixture(f"{cycle.order_id}:sell:{symbol}", symbol, "SELL", qty,
-                           decision_ms=start, match_ms=now, **asdict(q))
+                           decision_ms=attempt, match_ms=now, **asdict(q))
             old = self.balance["realized"]
             self.balance = apply_fixture(self.balance, "A", fill)
             self.limits.closed(now, self.balance["realized"] - old)
@@ -121,9 +132,11 @@ class Book:
             self.events.append(["REJECT", "capacity", symbol])
         return qty
 
-    def advance(self, cycle):
+    def advance(self, cycle, *, exit_policy=EXIT_RETRY_POLICY):
         now = cycle.now
-        if (type(now) is not int or not self.last_ms < now <= 10**14
+        if (type(exit_policy) is not str
+                or exit_policy not in (EXIT_RETRY_POLICY, LEGACY_EXIT_POLICY)
+                or type(now) is not int or not self.last_ms < now <= 10**14
                 or not isinstance(cycle.order_id, str) or not cycle.order_id.strip()
                 or not cycle.quotes.keys() <= WATCHLIST
                 or cycle.signal is not None and cycle.signal not in WATCHLIST):
@@ -137,7 +150,7 @@ class Book:
                 if quote.executable(now):
                     quotes[symbol] = quote
         exposure = self._mark(now, quotes)
-        self._sell(cycle, quotes)
+        self._sell(cycle, quotes, exit_policy=exit_policy)
         if any(e[0] == "SELL" for e in self.events):
             exposure = self._mark(now, quotes)
         if cycle.review is not None:
