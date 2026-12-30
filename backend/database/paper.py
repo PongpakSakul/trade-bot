@@ -15,8 +15,29 @@ VERSION = "v2"
 EXIT_POLICY_KEY = "exit_policy"
 
 
+def _json(raw):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def _same(a, b):
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def _decode_cycle(raw):
-    payload = json.loads(raw)
+    payload = _json(raw)
     if not isinstance(payload, dict):
         raise ValueError("invalid journal cycle")
     if EXIT_POLICY_KEY in payload:
@@ -82,15 +103,15 @@ def _account(db, trial, key, pending=None, *, observe=None):
         if book:
             f, policy = _decode_cycle(raw)
         else:
-            f, policy = Fixture(**json.loads(raw)), None
+            f, policy = Fixture(**_json(raw)), None
         if seq != len(seen) + 1 or order_id != f.order_id or order_id in seen:
             raise ValueError("invalid journal sequence or ID")
         account = advance(f, policy)
-        if account != json.loads(snapshot):
+        if not _same(account, _json(snapshot)):
             raise ValueError("journal mismatch")
         if observe is not None:
             observe(f, account)
-    if account != json.loads(row[0]):
+    if not _same(account, _json(row[0])):
         raise ValueError("paper balance mismatch")
     if pending is not None:
         if pending.order_id in seen:
