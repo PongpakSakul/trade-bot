@@ -1,6 +1,6 @@
-# ส่งต่องาน Sentinel ให้ Antigravity
+# ส่งต่องาน Sentinel
 
-เป้าหมายคือปิดเกณฑ์ตรวจรับ **Phase 1 — หุ้นสหรัฐเป็นตลาดแรก** ตาม [plan.md](plan.md#ระยะ-1--หุ้นสหรัฐเป็นตลาดแรก) เริ่มจากอ่าน [AGENTS.md](AGENTS.md), [README.md](README.md) และเทียบแผนกับโค้ดปัจจุบันก่อนแก้ไข ผล pytest ก่อนส่งต่อคือ **60 passed** ส่วน PostgreSQL smoke ยังไม่ยืนยัน ให้บันทึกคำสั่งและผลจริงในรอบตรวจใหม่
+อ่าน [ROADMAP.md](ROADMAP.md) ก่อนเพื่อดูสถานะ เจ้าของงาน และลำดับถัดไป แล้วอ่าน [AGENTS.md](AGENTS.md), [README.md](README.md) และ [plan.md](plan.md) เทียบกับโค้ดปัจจุบัน เอกสารนี้เก็บบริบทและขั้นตอนตรวจรับ Phase 1 ที่ยังต้องดำเนินการ
 
 ## สิ่งที่มีแล้วและขอบเขต
 
@@ -46,4 +46,13 @@ DATABASE_URL=postgresql://postgres:smoke_local_only@127.0.0.1:55432/sentinel_ste
 - [ ] ทดสอบคำขอเดิมซ้ำ ID เดิมแต่ข้อมูลต่าง และการรีสตาร์ตด้วยฐานทดสอบ ยืนยันยอดและสถานะออกค้างกู้คืนได้ ไม่มีรายการเพิ่มซ้ำ และ trial/พอร์ตไม่ปะปน
 - [ ] เปิด Dashboard และ Scanner บน stack ทดสอบหรือตรวจแบบอ่านอย่างเดียวที่พอร์ตเว็บ `3011` ของเครื่องเดิม ตรวจ A–D และ trial, ป้าย `PAPER TRADING`, Equity, Positions, History, Rejections & checks และ API health ตรวจ `/api/scans`, `/api/stocks`, `/api/paper`, `/api/portfolio` และการแสดงผลเมื่อ API ขาดข้อมูลหรือใช้งานไม่ได้
 
-อัปเดตช่องตรวจรับใน `plan.md` เมื่อผล A และ D กระทบยอดได้ การรีสตาร์ตไม่เพิ่มรายการซ้ำ และข้อมูลราคาล่มแล้วระบบหยุดเปิดเพิ่ม เก็บหลักฐานเคสที่ยังไม่ผ่านก่อนขยายไป Phase 2
+บันทึกผลและหลักฐานใน `ROADMAP.md` และอัปเดตช่องตรวจรับใน `plan.md` เมื่อผ่านเกณฑ์ครบ เก็บหลักฐานเคสที่ยังไม่ผ่านและติดตามงานวิจัยแยกจากเกณฑ์ตรวจรับเดิม
+
+## ลำดับงานตรวจรับและวิจัย
+
+- [ ] ตรวจหลักฐาน Phase 1 ด้วย `docs/phase1-audit.md` และสคริปต์ที่ยังไม่ติดตาม `scripts/phase1_audit.py` โดยรัน `.venv/bin/python scripts/phase1_audit.py` ควบคู่เช็กลิสต์ข้างต้น ผลออฟไลน์ไม่รับรอง live feed หรือ forward test
+- [ ] อ่าน `docs/crypto-spot.md` และ `docs/crypto-market-data.md` โดยไฟล์ที่ยังไม่ติดตาม `backend/trading/spot.py` และ `backend/providers/kraken.py` มี replay ในหน่วยความจำและ Kraken preflight อ่านอย่างเดียวบางส่วนแล้ว ยังต้องเชื่อมและตรวจตามเกณฑ์ระยะ 2 โดยไม่ถือว่า preflight อนุมัติการเทรด
+- Step 9C เสร็จในเครื่องแล้ว ดู [รายละเอียด](docs/crypto-journal.md) และ [Journal](backend/database/spot.py) สถานะและข้อจำกัดอยู่ใน `ROADMAP.md`
+- [ ] ทำ 9D เชื่อม Kraken แบบอ่านอย่างเดียวผ่าน Risk v2.0 ไปยังการจับคู่ spot จำลอง Journal และ Dashboard หน่วย USD โดยข้อมูล stale ต้องหยุดเปิดสถานะใหม่
+- [ ] ทำ 9E ตรวจรีสตาร์ต รายการซ้ำ แหล่งข้อมูลล่ม และกระทบยอด USD ก่อนฐาน C และงานวิจัย ตรวจเกณฑ์ Phase 1 ที่เหลือแยกกัน สมมติฐาน A1–A4 และ Nightweave v2.1 แยกจาก v2.0 รวมทั้ง B1–B3, C1–C4 และการเทียบ AI ยังไม่ผ่าน ส่วน B4 อยู่ระยะ 4 ไม่เริ่ม forward โดยอัตโนมัติ
+- [ ] Main อ่าน `docs/sentinel-skills.md` เลือกสกิลตามงานและรันเฉพาะข้อมูลสังเคราะห์ออฟไลน์ จากนั้นประสาน Codex Developer, AGY reviewer อ่านอย่างเดียว และ Codex Risk & QA ตาม `AGENTS.md` แยกผลสกิลจากคำตัดสินผู้ตรวจทั้งสอง
