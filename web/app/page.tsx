@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import Icon from "./Icon";
+import { spotFresh as isSpotFresh, spotFeed, quoteFresh, snapshotFresh, SpotQuote } from "./spotView";
 import Chart, { Point } from "./Chart";
 import "./dashboard.css";
 
@@ -40,6 +41,19 @@ type Portfolio = {
     };
     pending: [string, number, number];
   };
+};
+type Spot = {
+  trial: string;
+  as_of_ms: number;
+  last_event_ms: number | null;
+  cash: number;
+  equity: number | null;
+  realized: number;
+  fees: number;
+  positions: Record<string, { qty: number; basis: number; exit_at: number | null }>;
+  quotes: Record<string, SpotQuote>;
+  risk: { block: string | null; pending: Record<string, [string, number, number]>; limits: { daily_stop: boolean; locked: boolean; losses: number; resume_ms: number } };
+  history: { seq: number; kind: string; at_ms: number; symbol: string | null; accepted: boolean; reason: string | null }[];
 };
 type Report = {
   trial: string;
@@ -89,8 +103,11 @@ function useApi<T>(
   const [result, set] = useState<{ data?: T; url: string; failed?: boolean }>();
   useEffect(() => {
     let live = true,
-      controller: AbortController;
+      controller: AbortController, sequence = 0, busy = false;
     async function read() {
+      if (busy) return;
+      busy = true;
+      const current = ++sequence;
       controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 12000);
       try {
@@ -100,11 +117,12 @@ function useApi<T>(
         });
         if (!response.ok) throw Error();
         const data = await response.json();
-        if (live) set({ data, url });
+        if (live && current === sequence) set({ data, url });
       } catch {
-        if (live) set({ failed: true, url });
+        if (live && current === sequence) set({ failed: true, url });
       } finally {
         clearTimeout(timeout);
+        busy = false;
       }
     }
     read();
@@ -284,11 +302,12 @@ export default function Dashboard() {
     15000,
     refresh,
   );
+  const spot = useApi<Spot>("/api/spot", 3000, refresh);
   const scans = useApi<Feed>("/api/scans", 15000, refresh);
   const [now, setNow] = useState(0);
   useEffect(() => {
     setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 10000);
+    const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
   const accounts = report.data?.portfolios,
@@ -301,7 +320,12 @@ export default function Dashboard() {
   const history = (quote?.daily || []).slice(-range);
   const change = movement(history);
   const last = account?.points.at(-1);
+  const spotNow = Date.now();
+  const spotFresh = isSpotFresh(spot.data, spotNow);
+  const spotSnapshotFresh = snapshotFresh(spot.data, spotNow);
   const health = [
+    ["Spot journal", status(spot.data, spot.failed)],
+    ["Spot market", spot.failed ? "Unknown" : !spot.data ? "Loading" : spotFeed(spot.data, spotNow)],
     ["Portfolio", status(accounts, report.failed)],
     [
       "Yahoo Finance",
@@ -360,7 +384,7 @@ export default function Dashboard() {
           <details>
             <summary>
               <i
-                className={health.every(([, s]) => s === "Online") ? "ok" : ""}
+                className={health.every(([, s]) => s === "Online" || s === "Fresh quotes") ? "ok" : ""}
               />
               API health ▾
             </summary>
@@ -368,7 +392,7 @@ export default function Dashboard() {
               {health.map(([name, s]) => (
                 <div key={name}>
                   {name}
-                  <span className={s === "Online" ? "gain" : "warning"}>
+                  <span className={s === "Online" || s === "Fresh quotes" ? "gain" : "warning"}>
                     {s}
                   </span>
                 </div>
@@ -389,7 +413,7 @@ export default function Dashboard() {
         <div className="heading">
           <h1>Portfolio overview</h1>
           <label>
-            Trial{" "}
+            Stock trial{" "}
             <select
               aria-label="Trial"
               value={trial}
@@ -403,7 +427,7 @@ export default function Dashboard() {
             </select>
           </label>
         </div>
-        {report.failed && (
+        {report.failed && market !== "B" && (
           <p className="warning" role="alert">
             Portfolio unavailable · Check PostgreSQL and journal reconciliation.
           </p>
@@ -427,11 +451,68 @@ export default function Dashboard() {
                 {name}
                 <small>Portfolio {key}</small>
               </span>
-              <strong>{ledger(accounts?.[key]?.equity)}</strong>
+              <strong>{key === "B" ? ledger(spotFresh ? spot.data?.equity : null) : ledger(accounts?.[key]?.equity)}</strong>
             </button>
           ))}
         </div>
-        <div className="layout">
+        {market === "B" ? (
+          <section className="panel focus">
+            <h2>Crypto Spot · Paper trial {spot.data?.trial || "spot-9d"}</h2>
+            {spot.failed ? (
+              <p className="warning" role="alert">Spot journal unavailable</p>
+            ) : !spot.data ? (
+              <p>Loading spot journal</p>
+            ) : (
+              <>
+                <p>Replay verified · Last event {timestamp(spot.data.last_event_ms)} · Snapshot {timestamp(spot.data.as_of_ms)}</p>
+                {!spotSnapshotFresh && <p className="warning">Snapshot stale</p>}
+                {(spot.data.equity == null || !spotFresh) && <p className="warning">Valuation unavailable</p>}
+                <div className="stats" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))" }}>
+                  {[["Cash", spot.data.cash], ["NAV", spotFresh ? spot.data.equity : null], ["Realized P&L", spot.data.realized], ["Fees", spot.data.fees]].map(([label, value]) => (
+                    <div key={label}><small>{label}</small><b>{ledger(typeof value === "number" ? value : null)}</b></div>
+                  ))}
+                </div>
+                <h3>Risk engine · v2.0</h3>
+                <p>Per trade risk 1% · Position / total cap 10% / 30% · Maximum 3 positions</p>
+                {spotSnapshotFresh ? (
+                  <p className={spot.data.risk.block ? "warning" : ""}>
+                    {spot.data.risk.block || "No pause recorded"} · Daily stop {spot.data.risk.limits.daily_stop ? "active" : "off"} · Drawdown lock {spot.data.risk.limits.locked ? "active" : "off"} · Loss streak {spot.data.risk.limits.losses} · Resume {timestamp(spot.data.risk.limits.resume_ms)}
+                  </p>
+                ) : <p>Risk status unknown · snapshot stale</p>}
+                <h3>Market · normalized USD</h3>
+                {Object.entries(spot.data.quotes).filter(([, q]) => spotSnapshotFresh && quoteFresh(q, spotNow)).length ? (
+                  <table>
+                    <thead><tr><th>Asset</th><th>Bid</th><th>Ask</th><th>Event</th></tr></thead>
+                    <tbody>{Object.entries(spot.data.quotes).filter(([, q]) => spotSnapshotFresh && quoteFresh(q, spotNow)).map(([symbol, q]) => (
+                      <tr key={symbol}><td>{symbol}</td><td>{money(q.bid_cents / 100)}</td><td>{money(q.ask_cents == null ? null : q.ask_cents / 100)}</td><td>{timestamp(q.event_ms)}</td></tr>
+                    ))}</tbody>
+                  </table>
+                ) : <p>No fresh market quotes</p>}
+                <h3>Positions</h3>
+                {Object.entries(spot.data.positions).length ? (
+                  <table>
+                    <thead><tr><th>Asset</th><th>Coins</th><th>Basis USD</th><th>Exit</th></tr></thead>
+                    <tbody>{Object.entries(spot.data.positions).map(([symbol, position]) => (
+                      <tr key={symbol}><td>{symbol}</td><td>{position.qty / 1e6}</td><td>{ledger(position.basis)}</td><td>{position.exit_at == null ? "Monitoring" : "Due"}</td></tr>
+                    ))}</tbody>
+                  </table>
+                ) : <p>No open positions</p>}
+                <h3>Pending orders</h3>
+                {Object.entries(spot.data.risk.pending).length ? (
+                  <ul>{Object.entries(spot.data.risk.pending).map(([id, [symbol, qty, at]]) => (
+                    <li key={id}>{symbol} · {qty / 1e6} coins · {timestamp(at)} · {id}</li>
+                  ))}</ul>
+                ) : <p>No pending orders</p>}
+                <h3>Recent journal events</h3>
+                {spot.data.history.length ? (
+                  <ul>{spot.data.history.map((event) => (
+                    <li key={event.seq}>{timestamp(event.at_ms)} · {event.kind} {event.symbol || ""} · {event.accepted ? "Accepted" : "Rejected"}{event.reason ? " · " + event.reason : ""}</li>
+                  ))}</ul>
+                ) : <p>No journal events</p>}
+              </>
+            )}
+          </section>
+        ) : <div className="layout">
           <section className="panel focus">
             <div className="toolbar">
               <div className="switch">
@@ -586,6 +667,7 @@ export default function Dashboard() {
           <Journal account={account} />
           <Risk account={account} market={market} />
         </div>
+        }
         <footer>
           Read only · No automatic orders{" "}
           <a href="/scanner">Open Solana scanner ↗</a>

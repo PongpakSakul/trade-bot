@@ -1,6 +1,7 @@
 """Transactional, replay-verified journal for offline portfolio B only."""
 import hashlib
 import json
+import re
 from dataclasses import asdict, fields, is_dataclass
 
 from backend.trading.spot import Quote, Replay
@@ -99,8 +100,9 @@ def initialize(db, trial, *, fee_bps=10, slip_bps=10):
     return state
 
 
-def _replay(db, trial):
-    row = db.execute('SELECT config, state, head FROM spot_accounts WHERE version=%s AND trial=%s FOR UPDATE', (VERSION, trial)).fetchone()
+def _replay(db, trial, *, lock=True, observe=None):
+    sql = 'SELECT config, state, head FROM spot_accounts WHERE version=%s AND trial=%s'
+    row = db.execute(sql + (' FOR UPDATE' if lock else ''), (VERSION, trial)).fetchone()
     if row is None:
         raise ValueError('missing spot account')
     config = _load(row[0])
@@ -119,6 +121,8 @@ def _replay(db, trial):
         if digest != stored_digest:
             raise ValueError('journal checksum mismatch')
         seen[event_id] = (event, outcome)
+        if observe is not None:
+            observe(seq, event, outcome)
     state = _state(r)
     if _dump(state) != _dump(_load(row[1])) or digest != row[2]:
         raise ValueError('spot account mismatch')
@@ -153,3 +157,82 @@ def record(db, trial, event_id, event):
     db.execute('UPDATE spot_accounts SET state=%s, head=%s WHERE version=%s AND trial=%s',
                (_dump(state), digest, VERSION, trial))
     return state, outcome
+
+
+
+def _prefix(trial, cycle_id, request):
+    raw = json.dumps([trial, cycle_id, request], separators=(',', ':'), ensure_ascii=True)
+    return '9d:' + hashlib.sha256(raw.encode()).hexdigest() + ':'
+
+
+def _verify_metadata(db, trial):
+    """Bind cycle cache and pair restrictions to replay-verified journal entries."""
+    rows = list(db.execute('SELECT event_id, outcome, state FROM spot_journal WHERE version=%s AND trial=%s ORDER BY seq', (VERSION, trial)))
+    if any(not row[0].startswith('9d:') for row in rows):
+        raise ValueError('mixed journal source')
+    journal = {row[0]: (_load(row[1]), _load(row[2]), index) for index, row in enumerate(rows)}
+    covered, expected_pairs = set(), {}
+    for cycle_id, request, raw in db.execute('SELECT cycle_id, request, result FROM spot_cycles WHERE trial=%s', (trial,)):
+        try:
+            args = _load(request)
+            result = _load(raw)
+            pair = args[0]
+            symbol = pair.split('/')[0]
+            if symbol in expected_pairs and expected_pairs[symbol] != pair:
+                raise ValueError('pair conflict')
+            expected_pairs[symbol] = pair
+            ids = result['event_ids']
+            if (not ids or len(set(ids)) != len(ids) or result['cycle_id'] != cycle_id or result['trial'] != trial or
+                any(not event_id.startswith(_prefix(trial, cycle_id, request)) or event_id not in journal for event_id in ids) or
+                [journal[event_id][2] for event_id in ids] != sorted(journal[event_id][2] for event_id in ids) or
+                _dump(result['outcomes']) != _dump([journal[event_id][0] for event_id in ids]) or
+                _dump(result['state']) != _dump(journal[ids[-1]][1])):
+                raise ValueError('invalid cycle cache')
+            covered.update(ids)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            raise ValueError('invalid cycle metadata') from exc
+    actual_pairs = {row[0]: row[1] for row in db.execute('SELECT symbol, pair FROM spot_pairs WHERE trial=%s', (trial,))}
+    if covered != set(journal) or actual_pairs != expected_pairs:
+        raise ValueError('incomplete cycle metadata')
+
+
+def snapshot(db, trial, now):
+    """Verify journal and project current valuation without modifying persisted state."""
+    _transaction(db)
+    _trial(trial)
+    if type(now) is not int or now < 0:
+        raise ValueError('invalid clock')
+    history = []
+    def observe(seq, event, outcome):
+        args = event['args']
+        history.append({'seq': seq, 'kind': event['kind'], 'at_ms': args.get('now'),
+                        'symbol': args.get('symbol', args.get('q', {}).get('symbol')),
+                        'accepted': outcome['accepted'], 'reason': outcome['reason']})
+        if len(history) > 20:
+            history.pop(0)
+    _, (replay, seen, _), _, _ = _replay(db, trial, lock=False, observe=observe)
+    if any(re.fullmatch(r'9d:[0-9a-f]{64}:.+', event_id) for event_id in seen):
+        _verify_metadata(db, trial)
+    if now < replay.now:
+        raise ValueError('clock regression')
+    last_event_ms = replay.now
+    replay.advance(now)
+    quotes = {}
+    for symbol, q in replay.quotes.items():
+        try:
+            q.validate(now)
+            if not q.halted:
+                quotes[symbol] = {'bid_cents': q.bid_cents, 'ask_cents': q.ask_cents if q.ask_qty else None,
+                                  'bid_qty': q.bid_qty, 'ask_qty': q.ask_qty,
+                                  'event_ms': q.event_ms, 'received_ms': q.received_ms,
+                                  'fx_event_ms': q.fx_event_ms, 'fx_received_ms': q.fx_received_ms}
+        except ValueError:
+            pass
+    return {'trial': trial, 'mode': 'PAPER TRADING', 'automatic': False,
+            'units_per_usd': 10**10, 'units_per_coin': 10**6, 'as_of_ms': now,
+            'last_event_ms': last_event_ms if last_event_ms >= 0 else None,
+            'cash': replay.cash, 'fees': replay.fees, 'realized': replay.realized,
+            'equity': replay.nav(), 'positions': replay.positions, 'quotes': quotes,
+            'history': list(reversed(history)),
+            'risk': {'block': replay.limits.block(now), 'limits': asdict(replay.limits),
+                     'pending': replay.pending}}
